@@ -5,10 +5,13 @@ pub enum Error {
     InvalidUrl,
     InvalidToken,
     NonFiniteFloat,
+    TransactionControl,
     Transport { kind: http.RequestError },
     Http { status: u16, kind: http.ResponseError },
     Authentication { status: u16 },
     Protocol { message: str },
+    Hrana { code: str, message: str },
+    Transaction { code: str, message: str },
     Sql { code: Option<str>, message: str },
 }
 

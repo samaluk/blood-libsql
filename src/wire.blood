@@ -10,6 +10,7 @@ priv struct Pipeline {
 @std.Json(tag: "type", rename_all: "snake_case")
 priv enum Request {
     Execute { stmt: WireStatement },
+    Batch { batch: Batch },
     Sequence { sql: str },
     Close,
 }
@@ -47,11 +48,11 @@ priv struct PipelineResult {
 @std.Json(tag: "type", rename_all: "snake_case")
 priv enum StreamResult {
     Ok { response: Response },
-    Error { error: SqlError },
+    Error { error: ServerError },
 }
 
 @derive(std.Json)
-priv struct SqlError {
+priv struct ServerError {
     priv code: Option<str>
     priv message: str
 }
@@ -60,6 +61,7 @@ priv struct SqlError {
 @std.Json(tag: "type", rename_all: "snake_case")
 priv enum Response {
     Execute { result: StatementResult },
+    Batch { result: BatchResult },
     Sequence,
     Close,
 }
@@ -73,10 +75,22 @@ priv struct StatementResult {
     priv replication_index: Option<str>
 }
 
+priv fn server_error(move error: ServerError) -> Error {
+    let ServerError { code, message } = move error
+    let .Some(name) = move code else { return .Sql { code: .None, message } }
+    if name == "TRANSACTION_TIMEOUT" || name == "TRANSACTION_BUSY" || name == "STREAM_EXPIRED" {
+        return .Transaction { code: name, message }
+    }
+    if name.starts_with("SQLITE_") || name.starts_with("SQL_") || name.starts_with("ARGS_") || name == "SCHEMA_MIGRATION_ERROR" {
+        return .Sql { code: .Some(name), message }
+    }
+    .Hrana { code: name, message }
+}
+
 priv fn stream_response(move result: StreamResult) -> Response fails { Error } {
     match move result {
         .Ok(response) => response,
-        .Error(error) => fail .Sql { code: error.code, message: error.message },
+        .Error(error) => fail server_error(move error),
     }
 }
 
@@ -125,6 +139,13 @@ priv fn decode_value(move value: WireValue) -> Value fails { Error } {
     }
 }
 
+priv fn replication_index(index: Option<str>) -> Option<u64> fails { Error } {
+    let .Some(s) = index else { return .None }
+    try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Protocol("invalid replication index"),
+    }
+}
+
 priv fn result_set(move result: StatementResult) -> ResultSet fails { Error } {
     let rows = Vec.with_capacity<Row>(result.rows.len())
     for cells in move result.rows {
@@ -137,11 +158,8 @@ priv fn result_set(move result: StatementResult) -> ResultSet fails { Error } {
         .Some(s) => .Some(integer(s)?),
         .None => .None,
     }
-    let replication_index: Option<u64> = match result.replication_index {
-        .Some(s) => try { .Some(std.num.parse_u64(s)?) } catch {
-            std.Malformed { .. } | std.Overflow { .. } => fail .Protocol("invalid replication index"),
-        },
-        .None => .None,
+    ResultSet {
+        columns: result.cols, rows, affected_row_count: result.affected_row_count,
+        last_insert_rowid, replication_index: replication_index(result.replication_index)?,
     }
-    ResultSet { columns: result.cols, rows, affected_row_count: result.affected_row_count, last_insert_rowid, replication_index }
 }

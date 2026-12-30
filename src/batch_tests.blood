@@ -1,0 +1,85 @@
+namespace libsql
+
+priv const EMPTY_STEP: str = r#"{"cols":[],"rows":[],"affected_row_count":0}"#
+
+priv fn batch_reply(results: str, errors: str) needs { http.ClientStubCtrl } {
+    success("{\"type\":\"batch\",\"result\":{\"step_results\":[$results],\"step_errors\":[$errors],\"replication_index\":\"42\"}}")
+}
+
+test "one POST chains statements on success and rolls back unless commit succeeds" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db")?
+        let update = r#"{"cols":[],"rows":[],"affected_row_count":1}"#
+        let select = r#"{"cols":[{"name":"v"}],"rows":[[{"type":"integer","value":"2"}]],"affected_row_count":0}"#
+        batch_reply("$EMPTY_STEP,$update,$select,$EMPTY_STEP,null", "null,null,null,null,null")
+        let results = client.batch([
+            .{ sql: "UPDATE t SET v=?", args: .Positional([.Integer(2)]) },
+            .{ sql: "SELECT v FROM t" },
+        ])?
+        assert results.len() == 2 && results[0].affected_row_count == 1
+        assert results[1].rows[0].values[0] == .Integer(2)
+        assert results[0].replication_index == .Some(42) && results[1].replication_index == .Some(42)
+        let _ = single_post(r#"{"baton":null,"requests":[{"type":"batch","batch":{"steps":[
+            {"stmt":{"sql":"BEGIN"}},
+            {"condition":{"type":"ok","step":0},"stmt":{"sql":"UPDATE t SET v=?","args":[{"type":"integer","value":"2"}]}},
+            {"condition":{"type":"ok","step":1},"stmt":{"sql":"SELECT v FROM t"}},
+            {"condition":{"type":"ok","step":2},"stmt":{"sql":"COMMIT"}},
+            {"condition":{"type":"not","cond":{"type":"ok","step":3}},"stmt":{"sql":"ROLLBACK"}}
+        ]}},{"type":"close"}]}"#)?
+    }
+}
+
+test "a failed step or deferred commit returns its original SQL error including when rollback also fails" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db")?
+        let failed = r#"{"code":"SQLITE_CONSTRAINT","message":"constraint failed"}"#
+        let rollback = r#"{"code":"SQLITE_UNKNOWN","message":"no transaction is active"}"#
+        let expected: Result<Vec<ResultSet>, Error> = .Err(.Sql { code: .Some("SQLITE_CONSTRAINT"), message: "constraint failed" })
+        batch_reply("$EMPTY_STEP,null,null,null", "null,$failed,null,$rollback")
+        assert (try client.batch([.{ sql: "INSERT OR ROLLBACK INTO t VALUES(1)" }])) == expected
+        batch_reply("$EMPTY_STEP,$EMPTY_STEP,null,$EMPTY_STEP", "null,null,$failed,null")
+        assert (try client.batch([.{ sql: "INSERT INTO t VALUES(1)" }])) == expected
+    }
+}
+
+test "a batch never reports partial results or a skipped commit as success" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db")?
+        let statements: Vec<Statement> = [.{ sql: "SELECT 1" }]
+        for results in [
+            "$EMPTY_STEP,$EMPTY_STEP,null", "$EMPTY_STEP,$EMPTY_STEP,null,$EMPTY_STEP",
+            "$EMPTY_STEP,null,$EMPTY_STEP,null", "$EMPTY_STEP,$EMPTY_STEP,$EMPTY_STEP,$EMPTY_STEP",
+            "null,$EMPTY_STEP,$EMPTY_STEP,null",
+        ] {
+            batch_reply(results, "null,null,null,null")
+            assert (try client.batch(statements)) is .Err(.Protocol(_))
+        }
+        batch_reply("$EMPTY_STEP,$EMPTY_STEP,$EMPTY_STEP,null", "null")
+        assert (try client.batch(statements)) is .Err(.Protocol(_))
+    }
+}
+
+test "transaction commands cannot commit a batch early even after comments and empty statements" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db")?
+        for sql in ["BEGIN", "commit;", "; /* before */ EnD TRANSACTION", "-- note\n  rollback", "\u{feff}SAVEPOINT a", "RELEASE a"] {
+            let invalid = try client.batch([.{ sql: "INSERT INTO t VALUES (1)" }, .{ sql: sql.clone() }])
+            assert invalid is .Err(.TransactionControl)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "transaction failures and Hrana limits remain distinguishable from SQL errors" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db")?
+        let busy = r#"{"code":"TRANSACTION_BUSY","message":"busy"}"#
+        batch_reply("null,null,null,null", "$busy,null,null,null")
+        let result = try client.batch([.{ sql: "UPDATE t SET n=1" }])
+        assert result == .Err(.Transaction { code: "TRANSACTION_BUSY", message: "busy" })
+        stub(200, r#"{"baton":null,"results":[{"type":"error","error":{"code":"RESPONSE_TOO_LARGE","message":"too big"}},
+            {"type":"ok","response":{"type":"close"}}]}"#)
+        let large = try client.execute(sql: "SELECT * FROM t")
+        assert large == .Err(.Hrana { code: "RESPONSE_TOO_LARGE", message: "too big" })
+    }
+}
