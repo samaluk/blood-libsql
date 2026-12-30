@@ -39,4 +39,15 @@ jobs:
         run: |
           mkdir -m 700 "$XDG_CACHE_HOME" "$BLOOD_PKG_CACHE"
           mise run loopback
-      - run: git diff --exit-code -- package.lock
+      - name: Cross-check both clients and verify the benchmark writes
+        working-directory: bench
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/conformance-cache
+          BLOOD_PKG_CACHE: ${{ runner.temp }}/conformance-packages
+        run: |
+          mkdir -m 700 "$XDG_CACHE_HOME" "$BLOOD_PKG_CACHE"
+          mise trust
+          mise install
+          mise exec -- npm ci --omit=optional --ignore-scripts --no-audit --no-fund
+          mise exec -- npm run bench
+      - run: git diff --exit-code -- package.lock bench/package-lock.json

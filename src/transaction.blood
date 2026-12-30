@@ -1,0 +1,65 @@
+namespace libsql
+
+pub linear struct Transaction {
+    priv stream: Stream
+}
+
+priv struct Stream {
+    priv client: Client
+    priv baton: Option<str> = .None
+}
+
+priv fn route(mut client: Client, url: str) fails { Error } {
+    let next = http.origin(parse_base(url)?)
+    for origin in client.origins {
+        if origin.eq_ignore_ascii_case(next) {
+            client.request.url = pipeline_url(url)
+            return
+        }
+    }
+    fail .UntrustedOrigin
+}
+
+priv fn finish(mut stream: Stream, sql: str) needs { http.Client } fails { Error } {
+    let baton = stream.baton.take() ?? fail .TransactionClosed
+    let response = pipeline(stream.client, .Execute(WireStatement { sql: sql.clone() }), .Some(baton))?
+    let _ = execute_result(move response)?
+}
+
+priv fn run_statement(mut stream: Stream, stmt: Statement) -> ResultSet needs { http.Client } fails { Error } {
+    errdefer { if stream.baton.is_some() { let _ = try finish(mut stream, "ROLLBACK") } }
+    if stream.baton.is_some() && transaction_control(stmt.sql) { fail .TransactionControl }
+    let operation = Request.Execute(encode_statement(stmt)?)
+    let reply = post(stream.client, Pipeline { baton: stream.baton.take(), requests: [move operation] })?
+    if reply.base_url is .Some(url) { route(mut stream.client, url)? }
+    if reply.baton is .Some(token) && !token.is_empty() { stream.baton = move reply.baton }
+    if reply.results.len() != 1 { fail .Protocol("expected one transaction result") }
+    let first = reply.results.pop() ?? fail .Protocol("missing transaction result")
+    let response = stream_response(move first)?
+    if stream.baton.is_none() { fail .InvalidBaton }
+    execute_result(move response)?
+}
+
+pub fn Client.begin(client: Client) -> Transaction needs { http.Client } fails { Error } {
+    let stream = Stream { client: client.clone() }
+    let _ = run_statement(mut stream, .{ sql: "BEGIN" })?
+    Transaction { stream }
+}
+
+pub fn Transaction.execute(mut tx: Transaction, stmt: Statement) -> ResultSet needs { http.Client } fails { Error } {
+    if tx.stream.baton.is_none() { fail .TransactionClosed }
+    run_statement(mut tx.stream, stmt)?
+}
+
+pub fn Transaction.commit(mut tx: Transaction) needs { http.Client } fails { Error } {
+    finish(mut tx.stream, "COMMIT")?
+}
+
+pub fn Transaction.rollback(mut tx: Transaction) needs { http.Client } fails { Error } {
+    finish(mut tx.stream, "ROLLBACK")?
+}
+
+pub fn Transaction.close(move tx: Transaction) needs { http.Client } fails { Error } {
+    let Transaction { stream } = move tx
+    if stream.baton.is_some() { finish(mut stream, "ROLLBACK")? }
+}

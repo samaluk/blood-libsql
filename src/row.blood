@@ -1,0 +1,64 @@
+namespace libsql
+
+pub fn ResultSet.column_index(result: ResultSet, name: str) -> u64 fails { Error } {
+    let found: Option<u64> = .None
+    for i in 0..result.columns.len() {
+        if result.columns[i].name is .Some(label) && label == name {
+            if found.is_some() { fail .AmbiguousColumn(name.clone()) }
+            found = .Some(i)
+        }
+    }
+    found ?? fail .ColumnNotFound(name.clone())
+}
+
+priv fn cell(row: Row, index: u64) -> view Value from { row } fails { Error } {
+    row.values.get_view(index) ?? fail .ColumnOutOfBounds(index)
+}
+
+pub fn Row.opt_int(row: Row, index: u64) -> Option<i64> fails { Error } {
+    match cell(row, index)? {
+        .Null => .None,
+        .Integer(n) => .Some(n),
+        _ => fail .ColumnType { index, expected: "integer" },
+    }
+}
+
+pub fn Row.int(row: Row, index: u64) -> i64 fails { Error } {
+    row.opt_int(index)? ?? fail .NullColumn(index)
+}
+
+pub fn Row.opt_float(row: Row, index: u64) -> Option<f64> fails { Error } {
+    match cell(row, index)? {
+        .Null => .None,
+        .Float(f) => .Some(f),
+        _ => fail .ColumnType { index, expected: "float" },
+    }
+}
+
+pub fn Row.float(row: Row, index: u64) -> f64 fails { Error } {
+    row.opt_float(index)? ?? fail .NullColumn(index)
+}
+
+pub fn Row.opt_text(row: Row, index: u64) -> Option<view str> from { row } fails { Error } {
+    match cell(row, index)? {
+        .Null => .None,
+        .Text(s) => .Some(s),
+        _ => fail .ColumnType { index, expected: "text" },
+    }
+}
+
+pub fn Row.text(row: Row, index: u64) -> view str from { row } fails { Error } {
+    row.opt_text(index)? ?? fail .NullColumn(index)
+}
+
+pub fn Row.opt_blob(row: Row, index: u64) -> Option<[u8]> from { row } fails { Error } {
+    match cell(row, index)? {
+        .Null => .None,
+        .Blob(bytes) => .Some(bytes.view_of()),
+        _ => fail .ColumnType { index, expected: "blob" },
+    }
+}
+
+pub fn Row.blob(row: Row, index: u64) -> [u8] from { row } fails { Error } {
+    row.opt_blob(index)? ?? fail .NullColumn(index)
+}

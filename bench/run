@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dir=$(mktemp -d)
+trap 'rm -rf -- "$dir"' EXIT
+blood pkg fetch
+blood --frozen build bench.main --offline --release -o "$dir/client"
+tools/with-sqld node bench/compare.mjs "$dir/client" "$@"

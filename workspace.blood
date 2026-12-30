@@ -1,5 +1,5 @@
 Workspace {
-    members: [".", "loopback"]
+    members: [".", "loopback", "bench/native"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

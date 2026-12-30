@@ -1,0 +1,12 @@
+{
+  "name": "blood-libsql-bench",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "./run",
+    "bench": "./run --bench"
+  },
+  "dependencies": {
+    "@libsql/client": "0.18.0"
+  }
+}
