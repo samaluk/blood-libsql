@@ -1,0 +1,66 @@
+namespace loopback
+
+priv fn round_trip(db: libsql.Client) needs { http.Client } fails { libsql.Error } {
+    let values: Vec<libsql.Value> = [
+        .Integer(std.i64.MIN), .Integer(std.i64.MAX), .Null, .Float(-2.25),
+        .Text("Ñandú 雪 🦕 ' ; \"\n"), .Blob([0, 255, 128, 65]), .Blob([]),
+    ]
+    let created = db.execute(sql: "INSERT INTO types VALUES (?,?,?,?,?,?,?)", args: .Positional(values.clone()))?
+    assert created.affected_row_count == 1 && created.last_insert_rowid == .Some(std.i64.MIN)
+    let failed = try db.sequence("DROP TABLE missing; DELETE FROM types;")
+    assert failed is .Err(.Sql { code: .Some(_), .. })
+    let read = db.execute(sql: "SELECT * FROM types WHERE id=:id", args: .Named([("id", .Integer(std.i64.MIN))]))?
+    assert read.columns[0].name == .Some("id") && read.columns[0].decltype == .Some("INTEGER")
+    assert read.rows.len() == 1 && read.rows[0].values == values
+    assert read.replication_index.is_some()
+}
+
+priv fn save(expected: i64, snapshot: str) -> libsql.Statement {
+    libsql.Statement {
+        sql: r#"INSERT INTO rooms VALUES (:id, :version, :snapshot)
+                 ON CONFLICT(id) DO UPDATE SET version=excluded.version, snapshot=excluded.snapshot
+                 WHERE rooms.version=:expected"#,
+        args: .Named([
+            ("id", .Text("room")), ("version", .Integer(expected + 1)),
+            ("snapshot", .Text(snapshot.clone())), ("expected", .Integer(expected)),
+        ]),
+    }
+}
+
+priv fn snapshots(db: libsql.Client) needs { http.Client } fails { libsql.Error } {
+    let read = libsql.Statement { sql: "SELECT version, snapshot FROM rooms" }
+    assert db.batch([])?.is_empty()
+    let created = db.batch([save(0, "first")])?
+    assert created.len() == 1 && created[0].affected_row_count == 1
+    assert created[0].replication_index.is_some()
+    let saved = db.batch([save(1, "second"), read.clone()])?
+    assert saved.len() == 2 && saved[0].affected_row_count == 1
+    assert saved[1].rows[0].values == [.Integer(2), .Text("second")]
+    let stale = db.batch([save(1, "stale")])?
+    assert stale[0].affected_row_count == 0
+    let failed = try db.batch([
+        save(2, "must roll back"),
+        .{ sql: "INSERT INTO rooms VALUES ('room', 4, 'duplicate')" },
+        .{ sql: "DELETE FROM rooms" },
+    ])
+    assert failed is .Err(.Sql { code: .Some("SQLITE_CONSTRAINT"), .. })
+    assert db.execute(read)?.rows == saved[1].rows
+}
+
+pub fn main() fails { libsql.Error, std.Malformed, std.Overflow } {
+    provide {
+        std.sys.Host, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let port = std.num.parse_u16(std.sys.Env.var("BLOOD_LIBSQL_PORT") ?? "")?
+        let db = libsql.Client.new(url: "http://127.0.0.1:$port")?
+        db.sequence(r#"
+            CREATE TABLE types (id INTEGER PRIMARY KEY, n INTEGER, z, f REAL, t TEXT, b BLOB, empty BLOB);
+            CREATE TABLE rooms (id TEXT PRIMARY KEY, version INTEGER, snapshot TEXT);
+        "#)?
+        round_trip(db)?
+        std.sys.Stdio.eprintln("Passed sequence and execute with signed 64-bit limits, NULL, float, Unicode and blobs")
+        snapshots(db)?
+        std.sys.Stdio.eprintln("Passed atomic upserts, stale version and rollback after a duplicate key")
+    }
+}

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+other=$(find src -type f ! -name '*.blood')
+if [ -n "$other" ]; then
+    printf 'Only Blood source belongs in src. Found\n%s\n' "$other" >&2
+    exit 1
+fi
+
+forbidden='std\.(Unsafe|ffi|os\.(Libc|exec|spawn)|sys\.(Process|ProcSys|command|spawn))|extern[[:space:]]+service|allow_ffi|ffi:|\.cast_[a-z0-9_]+\(|@(allow|suppress)\(|(^|[[:space:]])//'
+if grep -rnE "$forbidden" src package.blood workspace.blood; then
+    printf '%s\n' 'Remove the escape hatch or source comment above.' >&2
+    exit 1
+else
+    [ "$?" = 1 ]
+fi
