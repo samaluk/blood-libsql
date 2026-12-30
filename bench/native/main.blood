@@ -1,0 +1,12 @@
+namespace bench
+
+pub fn main() fails { libsql.Error, std.Malformed, std.Overflow } {
+    provide {
+        std.sys.Host, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let port = std.num.parse_u16(std.sys.Env.var("BLOOD_LIBSQL_PORT") ?? "")?
+        let db = libsql.Client.new(url: "http://127.0.0.1:$port")?
+        verify(db)?
+    }
+}

@@ -1,0 +1,45 @@
+namespace bench
+
+priv fn verify(db: libsql.Client) needs { http.Client } fails { libsql.Error } {
+    let values: Vec<libsql.Value> = [
+        .Integer(std.i64.MIN), .Integer(std.i64.MAX), .Null, .Float(-2.25),
+        .Text("Ñandú 雪 🦕 ' ; \"\n"), .Blob([0, 255, 128, 65]), .Blob([]),
+    ]
+    let from_node = db.execute(sql: "SELECT * FROM node_rows")?
+    let expected = values.clone()
+    expected.push(.Integer(2))
+    assert from_node.rows.len() == 1 && from_node.rows[0].values == expected
+    db.sequence(r#"
+        CREATE TABLE blood_rows (lo INTEGER PRIMARY KEY, hi INTEGER, z, f REAL, t TEXT, b BLOB, empty BLOB);
+        ALTER TABLE blood_rows ADD version INTEGER DEFAULT 0;
+    "#)?
+    let insert = db.execute(sql: "INSERT INTO blood_rows VALUES (?,?,?,?,?,?,?,0)", args: .Positional(values))?
+    assert insert.affected_row_count == 1 && insert.last_insert_rowid == .Some(std.i64.MIN)
+    let update = libsql.Statement {
+        sql: "UPDATE blood_rows SET version=version+1 WHERE version=:expected",
+        args: .Named([("expected", .Integer(0))]),
+    }
+    let read = libsql.Statement { sql: "SELECT version FROM blood_rows" }
+    let applied = db.batch([update.clone(), read.clone()])?
+    assert applied[0].affected_row_count == 1 && applied[1].rows[0].int(0)? == 1
+    assert db.batch([update])?[0].affected_row_count == 0
+    let write = libsql.Statement { sql: "UPDATE blood_rows SET version=-1" }
+    let duplicate = try db.batch([
+        write.clone(), .{ sql: "INSERT INTO blood_rows(lo) VALUES(?)", args: .Positional([.Integer(std.i64.MIN)]) },
+    ])
+    assert duplicate is .Err(.Sql { code: .Some("SQLITE_CONSTRAINT"), .. })
+    assert db.execute(read)?.rows[0].int(0)? == 1
+
+    let discard = db.begin()?
+    defer discard.close()?
+    assert discard.execute(write)?.affected_row_count == 1
+    assert discard.execute(read)?.rows[0].int(0)? == -1
+    discard.rollback()?
+    let tx = db.begin()?
+    defer tx.close()?
+    let version = tx.execute(read)?.rows[0].int(0)?
+    assert version == 1
+    let saved = tx.execute(sql: "UPDATE blood_rows SET version=?", args: .Positional([.Integer(version + 1)]))?
+    assert saved.affected_row_count == 1
+    tx.commit()?
+}
