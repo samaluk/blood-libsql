@@ -1,0 +1,42 @@
+namespace libsql
+
+test "typed access preserves values and only SQL NULL becomes None" {
+    let row = Row { values: [
+        .Integer(std.i64.MIN), .Float(2.5), .Text("Una habitación en Valparaíso ☀"), .Blob([0, 255]), .Null, .Blob([]), .Text(""),
+    ] }
+    assert row.int(0)? == std.i64.MIN && row.opt_int(0)? == .Some(std.i64.MIN)
+    assert row.float(1)? == 2.5 && row.opt_float(1)? == .Some(2.5)
+    assert row.text(2)? == "Una habitación en Valparaíso ☀"
+    assert row.blob(3)?.len == 2 && row.blob(3)?[1] == 255
+    assert row.opt_int(4)?.is_none() && row.opt_float(4)?.is_none()
+    assert row.opt_text(4)?.is_none() && row.opt_blob(4)?.is_none()
+    assert row.blob(5)?.len == 0 && row.text(6)?.is_empty()
+    assert (try row.int(4)) is .Err(.NullColumn(4))
+    assert (try row.float(4)) is .Err(.NullColumn(4))
+    assert (try row.text(4)) is .Err(.NullColumn(4))
+    assert (try row.blob(4)) is .Err(.NullColumn(4))
+}
+
+test "optional access checks bounds and never silently converts a different SQL type" {
+    let row = Row { values: [.Integer(7), .Text("7"), .Float(7.0)] }
+    assert (try row.opt_int(2)) == .Err(.ColumnType { index: 2, expected: "integer" })
+    assert (try row.opt_float(0)) == .Err(.ColumnType { index: 0, expected: "float" })
+    assert (try row.opt_text(0)) is .Err(.ColumnType { index: 0, .. })
+    assert (try row.opt_blob(1)) is .Err(.ColumnType { index: 1, .. })
+    assert (try row.opt_text(3)) is .Err(.ColumnOutOfBounds(3))
+    assert (try row.int(std.u64.MAX)) is .Err(.ColumnOutOfBounds(_))
+}
+
+test "look up an exact column name once per result and reject duplicate or missing names" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db")?
+        success(r#"{"type":"execute","result":{
+            "cols":[{"name":null},{"name":"id"},{"name":"id"},{"name":"ID"}],
+            "rows":[[{"type":"null"},{"type":"integer","value":"1"},{"type":"integer","value":"2"},{"type":"integer","value":"3"}]],
+            "affected_row_count":0}}"#)
+        let rs = db.execute(sql: "SELECT NULL, 1 AS id, 2 AS id, 3 AS ID")?
+        assert rs.rows[0].int(rs.column_index("ID")?)? == 3
+        assert (try rs.column_index("id")) == .Err(.AmbiguousColumn("id"))
+        assert (try rs.column_index("Id")) == .Err(.ColumnNotFound("Id"))
+    }
+}

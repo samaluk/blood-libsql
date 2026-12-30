@@ -12,6 +12,11 @@ priv fn round_trip(db: libsql.Client) needs { http.Client } fails { libsql.Error
     let read = db.execute(sql: "SELECT * FROM types WHERE id=:id", args: .Named([("id", .Integer(std.i64.MIN))]))?
     assert read.columns[0].name == .Some("id") && read.columns[0].decltype == .Some("INTEGER")
     assert read.rows.len() == 1 && read.rows[0].values == values
+    let row = read.rows[0]
+    assert row.int(read.column_index("n")?)? == std.i64.MAX
+    assert row.opt_text(2)?.is_none() && row.float(3)? == -2.25
+    assert row.text(4)? == "Ñandú 雪 🦕 ' ; \"\n"
+    assert row.blob(5)?[1] == 255 && row.blob(6)?.len == 0
     assert read.replication_index.is_some()
 }
 
