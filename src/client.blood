@@ -1,0 +1,74 @@
+namespace libsql
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidUrl,
+    InvalidToken,
+    NonFiniteFloat,
+    Transport { kind: http.RequestError },
+    Http { status: u16, kind: http.ResponseError },
+    Authentication { status: u16 },
+    Protocol { message: str },
+    Sql { code: Option<str>, message: str },
+}
+
+pub struct Config {
+    pub url: str
+    pub auth_token: Option<str> = .None
+    pub timeout: http.ClientTimeout = http.ClientTimeout {}
+}
+
+pub struct Client {
+    priv request: http.ClientRequest
+}
+
+pub fn Client.new(config: Config) -> Client fails { Error } {
+    let url = match try config.url.strip_prefix("libsql://") {
+        .Ok(address) => "https://$address",
+        .Err(_) => config.url.clone(),
+    }
+    let parsed = try { http.parse_url(url)? } catch { http.BadUrl { .. } => fail .InvalidUrl }
+    if url.contains("?") || url.contains("#") { fail .InvalidUrl }
+    if parsed.scheme == .Http && parsed.host != "localhost" && parsed.host != "127.0.0.1" && parsed.host != "[::1]" {
+        fail .InvalidUrl
+    }
+    let request = http.ClientRequest.post("${url.trim_matches("/")}/v2/pipeline").with_timeout(config.timeout)
+    if config.auth_token is .Some(token) {
+        request = try { request.with_bearer(token)? } catch { _ => fail .InvalidToken }
+    }
+    Client { request }
+}
+
+priv fn status_error(status: u16, move kind: http.ResponseError) -> Error {
+    if status == 401 || status == 403 { .Authentication(status) } else { .Http { status, kind } }
+}
+
+priv fn pipeline(client: Client, move operation: Request) -> Response needs { http.Client } fails { Error } {
+    let body = Pipeline { requests: [move operation, .Close] }
+    let request = client.request.clone().with_json(body)
+    let response = try { http.Client.execute(request)? } catch {
+        http.ClientError.Request { kind, .. } => fail .Transport(kind),
+        http.ClientError.Response { status, kind, .. } => fail status_error(status, move kind),
+    }
+    if !response.is_ok() { fail status_error(response.status, .Status) }
+    let reply = try { std.json.decode_bytes<PipelineResult>(response.body)? } catch {
+        std.json.Bad { at, .. } => fail .Protocol("invalid pipeline response at byte $at"),
+    }
+    if reply.baton.is_some() || reply.results.len() != 2 { fail .Protocol("expected a closed pipeline with two results") }
+    let close = reply.results.pop() ?? fail .Protocol("missing close result")
+    let first = reply.results.pop() ?? fail .Protocol("missing operation result")
+    let result = stream_response(move first)?
+    if !(stream_response(move close)? is .Close) { fail .Protocol("expected close response") }
+    result
+}
+
+pub fn Client.execute(client: Client, stmt: Statement) -> ResultSet needs { http.Client } fails { Error } {
+    let response = pipeline(client, .Execute(encode_statement(stmt)?))?
+    let .Execute(result) = move response else { fail .Protocol("expected execute response") }
+    result_set(move result)?
+}
+
+pub fn Client.sequence(client: Client, sql: str) needs { http.Client } fails { Error } {
+    let response = pipeline(client, .Sequence(sql.clone()))?
+    if !(response is .Sequence) { fail .Protocol("expected sequence response") }
+}

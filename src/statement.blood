@@ -1,0 +1,40 @@
+namespace libsql
+
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Integer(i64),
+    Float(f64),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+pub enum Args {
+    Positional(Vec<Value>),
+    Named(Vec<(str, Value)>),
+}
+
+pub struct Statement {
+    pub sql: str
+    pub args: Args = .Positional([])
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Column {
+    pub name: Option<str>
+    pub decltype: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct Row {
+    pub values: Vec<Value>
+}
+
+@derive(Eq, Show)
+pub struct ResultSet {
+    pub columns: Vec<Column>
+    pub rows: Vec<Row>
+    pub affected_row_count: u64
+    pub last_insert_rowid: Option<i64>
+    pub replication_index: Option<u64>
+}
