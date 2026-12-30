@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { db } from "./client.mjs"
+import { measure } from "./measure.mjs"
 
 const values = [
   -(1n << 63n), (1n << 63n) - 1n, null, -2.25,
@@ -55,6 +56,7 @@ try {
   assert.deepEqual(Array.from(result.rows[0]), [...values, 2n])
   console.log("Both clients read each other's committed rows with exact i64, NULL, float, Unicode and blob values")
   console.log("Both passed migrations, version conflicts, atomic rollback and interactive rollback and commit")
+  if (process.argv[3] === "--bench") await measure(db, process.argv[2])
 } finally {
   db.close()
 }

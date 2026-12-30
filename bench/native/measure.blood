@@ -1,0 +1,55 @@
+namespace bench
+
+@derive(std.Json)
+priv struct Measurements {
+    priv query: Vec<u64> = []
+    priv batch: Vec<u64> = []
+    priv transaction: Vec<u64> = []
+    priv peak_kib: u64 = 0
+}
+
+priv fn query(db: libsql.Client, read: libsql.Statement) needs { http.Client } fails { libsql.Error } {
+    assert db.execute(read)?.rows[0].int(0)? == 0
+}
+
+priv fn increment(db: libsql.Client, read: libsql.Statement) needs { http.Client } fails { libsql.Error } {
+    let tx = db.begin()?
+    defer tx.close()?
+    let next = tx.execute(read)?.rows[0].int(0)? + 1
+    let saved = tx.execute(sql: "UPDATE counters SET n=? WHERE id=0", args: .Positional([.Integer(next)]))?
+    assert saved.affected_row_count == 1
+    tx.commit()?
+}
+
+priv fn measure(db: libsql.Client, read: libsql.Statement) -> Measurements
+    needs { http.Client, std.sys.Fs } fails { libsql.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let upserts = Vec.with_capacity<libsql.Statement>(100)
+    for i in 1..=100 {
+        upserts.push(.{
+            sql: "INSERT INTO counters VALUES (?,1) ON CONFLICT(id) DO UPDATE SET n=n+1",
+            args: .Positional([.Integer(i.to_i64())]),
+        })
+    }
+    let samples = Measurements {}
+    for i in 0..120 {
+        let start = std.perf.now_ns()
+        query(db, read)?
+        if i >= 20 { samples.query.push(std.perf.now_ns() - start) }
+    }
+    for i in 0..25 {
+        let start = std.perf.now_ns()
+        let results = db.batch(upserts)?
+        assert results.len() == 100
+        if i >= 5 { samples.batch.push(std.perf.now_ns() - start) }
+    }
+    for i in 0..25 {
+        let start = std.perf.now_ns()
+        increment(db, read)?
+        if i >= 5 { samples.transaction.push(std.perf.now_ns() - start) }
+    }
+    let status = std.sys.Fs.read_text("/proc/self/status")?
+    for line in status.lines_views() {
+        if line.starts_with("VmHWM:") { samples.peak_kib = std.num.parse_u64(line.split_whitespace()[1])? }
+    }
+    samples
+}

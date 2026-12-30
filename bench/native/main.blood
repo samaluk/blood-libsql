@@ -1,12 +1,22 @@
 namespace bench
 
-pub fn main() fails { libsql.Error, std.Malformed, std.Overflow } {
+pub fn main() fails { libsql.Error, std.Malformed, std.Overflow, std.sys.IoError } {
     provide {
         std.sys.Host, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let port = std.num.parse_u16(std.sys.Env.var("BLOOD_LIBSQL_PORT") ?? "")?
         let db = libsql.Client.new(url: "http://127.0.0.1:$port")?
-        verify(db)?
+        let mode = std.sys.Env.arg(0) ?? ""
+        let read = libsql.Statement { sql: "SELECT n FROM counters WHERE id=?", args: .Positional([.Integer(0)]) }
+        if mode == "verify" {
+            verify(db)?
+        } else if mode == "cold" {
+            query(db, read)?
+            std.sys.Stdio.write_out("ok\n")?
+        } else {
+            assert mode == "warm"
+            std.sys.Stdio.write_out(std.json.encode(measure(db, read)?))?
+        }
     }
 }
