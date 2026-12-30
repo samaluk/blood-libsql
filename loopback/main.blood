@@ -52,6 +52,44 @@ priv fn snapshots(db: libsql.Client) needs { http.Client } fails { libsql.Error 
     assert db.execute(read)?.rows == saved[1].rows
 }
 
+priv fn abandon(db: libsql.Client) needs { http.Client } fails { libsql.Error } {
+    let tx = db.begin()?
+    defer tx.close()?
+    let _ = tx.execute(sql: "DELETE FROM rooms")?
+    let result = tx.execute(sql: "SELECT NULL")?
+    let _ = result.rows[0].int(0)?
+}
+
+priv fn transactions(db: libsql.Client) needs { http.Client } fails { libsql.Error } {
+    let read = libsql.Statement { sql: "SELECT version FROM rooms WHERE id='room'" }
+    let tx = db.begin()?
+    defer tx.close()?
+    let current = tx.execute(read)?
+    let version = current.rows[0].int(0)?
+    assert version == 2 && tx.execute(save(version, "third"))?.affected_row_count == 1
+    assert tx.execute(read)?.rows[0].int(0)? == 3
+    assert db.execute(read)?.rows[0].int(0)? == 2
+    tx.commit()?
+    assert (try tx.commit()) is .Err(.TransactionClosed)
+    assert db.execute(read)?.rows[0].int(0)? == 3
+
+    let cancelled = db.begin()?
+    defer cancelled.close()?
+    let _ = cancelled.execute(sql: "DELETE FROM rooms")?
+    cancelled.rollback()?
+    assert db.execute(read)?.rows[0].int(0)? == 3
+    assert (try abandon(db)) is .Err(.NullColumn(0))
+    assert db.execute(read)?.rows[0].int(0)? == 3
+
+    let failed = db.begin()?
+    defer failed.close()?
+    let _ = failed.execute(save(3, "discard"))?
+    let duplicate = try failed.execute(sql: "INSERT INTO rooms VALUES ('room', 5, 'duplicate')")
+    assert duplicate is .Err(.Sql { code: .Some("SQLITE_CONSTRAINT"), .. })
+    assert (try failed.commit()) is .Err(.TransactionClosed)
+    assert db.execute(read)?.rows[0].int(0)? == 3
+}
+
 pub fn main() fails { libsql.Error, std.Malformed, std.Overflow } {
     provide {
         std.sys.Host, http.DnsLookup,
@@ -67,5 +105,7 @@ pub fn main() fails { libsql.Error, std.Malformed, std.Overflow } {
         std.sys.Stdio.eprintln("Passed sequence and execute with signed 64-bit limits, NULL, float, Unicode and blobs")
         snapshots(db)?
         std.sys.Stdio.eprintln("Passed atomic upserts, stale version and rollback after a duplicate key")
+        transactions(db)?
+        std.sys.Stdio.eprintln("Passed interactive isolation, commit, rollback and cleanup after local and SQL errors")
     }
 }

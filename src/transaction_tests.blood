@@ -1,0 +1,188 @@
+namespace libsql
+
+priv const TX_OK: str = r#"{"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[],"affected_row_count":0}}}"#
+priv const TX_CLOSE: str = r#"{"type":"ok","response":{"type":"close"}}"#
+
+priv fn opened() needs { http.ClientStubCtrl } {
+    stub(200, "{\"baton\":\"a\",\"results\":[$TX_OK]}")
+}
+
+priv fn begin_and_close(db: Client) needs { http.Client } fails { Error } {
+    let tx = db.begin()?
+    tx.close()?
+}
+
+test "transactions rotate the baton, keep the last route and leave the client's endpoint alone" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db", auth_token: .Some("test"), timeout: .{ total_ms: 500 },
+            trusted_origins: ["https://worker.example:443"])?
+        stub(200, "{\"baton\":\"a\",\"base_url\":\"https://db/region/\",\"results\":[$TX_OK]}")
+        let tx = db.begin()?
+        defer tx.close()?
+        http.ClientStubCtrl.on_post("/region/v2/pipeline", 200, r#"{"baton":"b","base_url":"https://worker.example/session/",
+            "results":[{"type":"ok","response":{"type":"execute","result":{"cols":[{"name":"n"}],
+            "rows":[[{"type":"integer","value":"7"}]],"affected_row_count":0}}}]}"#)
+        let read = tx.execute(sql: "SELECT ?", args: .Positional([.Integer(7)]))?
+        assert read.rows[0].int(0)? == 7
+        http.ClientStubCtrl.on_post("/session/v2/pipeline", 200, "{\"baton\":\"c\",\"base_url\":null,\"results\":[$TX_OK]}")
+        let _ = tx.execute(sql: "UPDATE t SET n=:n", args: .Named([("n", .Integer(8))]))?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/session/v2/pipeline", 200, "{\"baton\":null,\"results\":[$TX_OK,$TX_CLOSE]}")
+        tx.commit()?
+        assert (try tx.execute(sql: "SELECT 1")) is .Err(.TransactionClosed)
+        assert (try tx.rollback()) is .Err(.TransactionClosed)
+        assert (try tx.commit()) is .Err(.TransactionClosed)
+        stub(200, "{\"results\":[$TX_OK,$TX_CLOSE]}")
+        let _ = db.execute(sql: "SELECT 1")?
+        let req = http.ClientStubCtrl.requests()
+        assert req.len() == 5
+        assert req[0].url == "https://db/v2/pipeline" && req[4].url == req[0].url
+        assert req[1].url == "https://db/region/v2/pipeline"
+        assert req[2].url == "https://worker.example/session/v2/pipeline" && req[3].url == req[2].url
+        for r in req {
+            assert r.headers.get("Authorization") == .Some("Bearer test")
+            assert r.timeout.total_ms == 500
+        }
+        assert req[0].body == .Json(r#"{"baton":null,"requests":[{"type":"execute","stmt":{"sql":"BEGIN"}}]}"#)
+        assert req[1].body == .Json(r#"{"baton":"a","requests":[{"type":"execute","stmt":{"sql":"SELECT ?","args":[{"type":"integer","value":"7"}]}}]}"#)
+        assert req[2].body == .Json(r#"{"baton":"b","requests":[{"type":"execute","stmt":{"sql":"UPDATE t SET n=:n","named_args":[{"name":"n","value":{"type":"integer","value":"8"}}]}}]}"#)
+        assert req[3].body == .Json(r#"{"baton":"c","requests":[{"type":"execute","stmt":{"sql":"COMMIT"}},{"type":"close"}]}"#)
+    }
+}
+
+test "explicit rollback and deferred close each finish an open stream exactly once" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db")?
+        for explicit in [true, false] {
+            opened()
+            let tx = db.begin()?
+            defer tx.close()?
+            stub(200, "{\"results\":[$TX_OK,$TX_CLOSE]}")
+            if explicit { tx.rollback()? }
+        }
+        let req = http.ClientStubCtrl.requests()
+        assert req.len() == 4 && req[3].body == req[1].body
+        assert req[1].body == .Json(r#"{"baton":"a","requests":[{"type":"execute","stmt":{"sql":"ROLLBACK"}},{"type":"close"}]}"#)
+    }
+}
+
+test "a statement error rolls back with the newest baton and retains the original failure" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db")?
+        opened()
+        let tx = db.begin()?
+        defer tx.close()?
+        stub(200, r#"{"baton":"new","base_url":"https://db/next","results":[{"type":"error",
+            "error":{"code":"SQLITE_CONSTRAINT","message":"duplicate"}}]}"#)
+        http.ClientStubCtrl.on_post("/next/v2/pipeline", 503, "unavailable")
+        let failed = try tx.execute(sql: "INSERT INTO t VALUES (1)")
+        assert failed == .Err(.Sql { code: .Some("SQLITE_CONSTRAINT"), message: "duplicate" })
+        assert (try tx.commit()) is .Err(.TransactionClosed)
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[2].url == "https://db/next/v2/pipeline"
+        assert requests[2].body == .Json(r#"{"baton":"new","requests":[{"type":"execute","stmt":{"sql":"ROLLBACK"}},{"type":"close"}]}"#)
+    }
+}
+
+test "expired or rejected batons are terminal and never replayed" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db")?
+        opened()
+        let tx = db.begin()?
+        defer tx.close()?
+        stub(400, r#"{"message":"The stream has expired due to inactivity","code":"STREAM_EXPIRED"}"#)
+        assert (try tx.execute(sql: "SELECT 1")) is .Err(.BatonExpired)
+        assert (try tx.commit()) is .Err(.TransactionClosed)
+        for body in ["Received an invalid baton", "Received a baton that has already been used", "Stream for this baton was closed"] {
+            opened()
+            let other = db.begin()?
+            defer other.close()?
+            stub(400, body)
+            assert (try other.rollback()) is .Err(.InvalidBaton)
+            assert (try other.rollback()) is .Err(.TransactionClosed)
+        }
+        assert http.ClientStubCtrl.request_count() == 8
+    }
+}
+
+test "ambiguous write or commit timeouts invalidate the stream without a retry" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db")?
+        for commit in [true, false] {
+            opened()
+            let tx = db.begin()?
+            defer tx.close()?
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_error(.Post, .Any, .Timeout(.Total))
+            if commit { assert (try tx.commit()) is .Err(.Transport(.Timeout(.Total))) }
+            else { assert (try tx.execute(sql: "UPDATE t SET n=n+1")) is .Err(.Transport(.Timeout(.Total))) }
+            assert (try tx.rollback()) is .Err(.TransactionClosed)
+        }
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "only trusted origins may receive a baton or bearer token" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db", auth_token: .Some("secret"))?
+        for url in ["https://db.other", "https://db:444", "http://127.0.0.1"] {
+            stub(200, "{\"baton\":\"a\",\"base_url\":\"$url\",\"results\":[$TX_OK]}")
+            assert (try begin_and_close(db)) is .Err(.UntrustedOrigin)
+        }
+        for url in ["http://db", "https://db?x", "file:///x", "https://db@other", "libsql://db", "/relative"] {
+            stub(200, "{\"baton\":\"a\",\"base_url\":\"$url\",\"results\":[$TX_OK]}")
+            assert (try begin_and_close(db)) is .Err(.InvalidUrl)
+        }
+        for origin in ["http://localhost", "https://example/a"] {
+            assert (try Client.new(url: "https://db", trusted_origins: [origin.clone()])) is .Err(.InvalidUrl)
+        }
+        assert http.ClientStubCtrl.request_count() == 9
+    }
+}
+
+test "an open stream needs a baton and exactly one execute result" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db")?
+        for baton in ["null", "\"\""] {
+            stub(200, "{\"baton\":$baton,\"results\":[$TX_OK]}")
+            assert (try begin_and_close(db)) is .Err(.InvalidBaton)
+        }
+        for results in ["", "$TX_OK,$TX_OK", TX_CLOSE] {
+            stub(200, "{\"baton\":\"a\",\"results\":[$results]}")
+            assert (try begin_and_close(db)) is .Err(.Protocol(_))
+        }
+    }
+}
+
+test "only transaction methods can end the transaction" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db")?
+        opened()
+        let tx = db.begin()?
+        defer tx.close()?
+        stub(200, "{\"results\":[$TX_OK,$TX_CLOSE]}")
+        assert (try tx.execute(sql: "-- early\n /* end */ COMMIT;")) is .Err(.TransactionControl)
+        assert (try tx.commit()) is .Err(.TransactionClosed)
+        let req = http.ClientStubCtrl.requests()
+        assert req.len() == 2
+        assert req[1].body == .Json(r#"{"baton":"a","requests":[{"type":"execute","stmt":{"sql":"ROLLBACK"}},{"type":"close"}]}"#)
+    }
+}
+
+test "a failed commit or close is reported once without reopening the transaction" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db")?
+        opened()
+        let tx = db.begin()?
+        defer tx.close()?
+        stub(200, r#"{"results":[{"type":"error","error":{"code":"SQLITE_CONSTRAINT","message":"deferred key"}},
+            {"type":"ok","response":{"type":"close"}}]}"#)
+        assert (try tx.commit()) is .Err(.Sql { code: .Some("SQLITE_CONSTRAINT"), .. })
+        assert (try tx.execute(sql: "SELECT 1")) is .Err(.TransactionClosed)
+        opened()
+        let other = db.begin()?
+        stub(503, "unavailable")
+        assert (try other.close()) is .Err(.Http { status: 503, .. })
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}

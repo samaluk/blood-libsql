@@ -41,6 +41,7 @@ priv enum WireValue {
 @derive(std.Json)
 priv struct PipelineResult {
     priv baton: Option<str>
+    priv base_url: Option<str>
     priv results: Vec<StreamResult>
 }
 
@@ -78,7 +79,8 @@ priv struct StatementResult {
 priv fn server_error(move error: ServerError) -> Error {
     let ServerError { code, message } = move error
     let .Some(name) = move code else { return .Sql { code: .None, message } }
-    if name == "TRANSACTION_TIMEOUT" || name == "TRANSACTION_BUSY" || name == "STREAM_EXPIRED" {
+    if name == "STREAM_EXPIRED" { return .BatonExpired }
+    if name == "TRANSACTION_TIMEOUT" || name == "TRANSACTION_BUSY" {
         return .Transaction { code: name, message }
     }
     if name.starts_with("SQLITE_") || name.starts_with("SQL_") || name.starts_with("ARGS_") || name == "SCHEMA_MIGRATION_ERROR" {
