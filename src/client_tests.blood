@@ -1,0 +1,156 @@
+namespace libsql
+
+priv fn stub(status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/v2/pipeline", status, body)
+}
+
+priv fn success(reply: str) needs { http.ClientStubCtrl } {
+    stub(200, "{\"baton\":null,\"results\":[{\"type\":\"ok\",\"response\":$reply},{\"type\":\"ok\",\"response\":{\"type\":\"close\"}}]}")
+}
+
+priv fn single_post(expected: str) -> http.ClientRequest needs { http.ClientStubCtrl } fails { std.json.Bad } {
+    let requests = http.ClientStubCtrl.requests()
+    assert requests.len() == 1 && requests[0].method == .Post
+    assert requests[0].body == .Json(std.json.Value.parse(expected)?.encode())
+    requests[0].clone()
+}
+
+test "execute sends typed parameters and preserves the full range of result metadata" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db.example///", auth_token: .Some("synthetic"), timeout: .{ total_ms: 2345 })?
+        success(r#"{"type":"execute","result":{
+            "cols":[{"name":"id","decltype":"INTEGER"},{"name":"v"},{"name":null},{"name":"x"},{"name":"b"},{"name":"n"}],
+            "rows":[[{"type":"integer","value":"-9223372036854775808"},{"type":"integer","value":"9223372036854775807"},
+                {"type":"text","value":"Ñandú 雪 🦕"},{"type":"float","value":-2.25},{"type":"blob","base64":"AP+AQQ"},{"type":"null"}]],
+            "affected_row_count":1,"last_insert_rowid":"-9223372036854775808","replication_index":"18446744073709551615",
+            "rows_written":1}}"#)
+        let values: Vec<Value> = [
+            .Integer(std.i64.MIN), .Integer(std.i64.MAX), .Text("Ñandú 雪 🦕"), .Float(-2.25), .Blob([0, 255, 128, 65]), .Null,
+        ]
+        let rs = client.execute(sql: "SELECT ?,?,?,?,?,?", args: .Positional(values.clone()))?
+        assert rs.rows.len() == 1 && rs.rows[0].values == values
+        assert rs.columns[0].name == .Some("id") && rs.columns[0].decltype == .Some("INTEGER")
+        assert rs.columns[2].name.is_none() && rs.columns[2].decltype.is_none()
+        assert rs.affected_row_count == 1 && rs.last_insert_rowid == .Some(std.i64.MIN)
+        assert rs.replication_index == .Some(std.u64.MAX)
+        let req = single_post(r#"{"baton":null,"requests":[
+            {"type":"execute","stmt":{"sql":"SELECT ?,?,?,?,?,?","args":[
+                {"type":"integer","value":"-9223372036854775808"},{"type":"integer","value":"9223372036854775807"},
+                {"type":"text","value":"Ñandú 雪 🦕"},{"type":"float","value":-2.25},
+                {"type":"blob","base64":"AP+AQQ"},{"type":"null"}]}},{"type":"close"}]}"#)?
+        assert req.url == "https://db.example/v2/pipeline"
+        assert req.headers.get("Authorization") == .Some("Bearer synthetic")
+        assert req.timeout.total_ms == 2345
+    }
+}
+
+test "named arguments stay separate from SQL and results accept padded or empty blobs" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "http://127.0.0.1:8000")?
+        success(r#"{"type":"execute","result":{"cols":[{"name":"bin"}],"rows":[
+            [{"type":"blob","base64":"AA=="}],[{"type":"blob","base64":""}]],"affected_row_count":0}}"#)
+        let rs = client.execute(sql: "SELECT :bin", args: .Named([(":bin", .Blob([0]))]))?
+        assert rs.rows[0].values[0] == .Blob([0]) && rs.rows[1].values[0] == .Blob([])
+        assert rs.last_insert_rowid.is_none() && rs.replication_index.is_none()
+        let req = single_post(r#"{"baton":null,"requests":[
+            {"type":"execute","stmt":{"sql":"SELECT :bin","named_args":[
+                {"name":":bin","value":{"type":"blob","base64":"AA"}}]}},{"type":"close"}]}"#)?
+        assert req.headers.get("Authorization").is_none()
+    }
+}
+
+test "sequence keeps the entire script and a reverse proxy path in one request" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "https://db.example/root/")?
+        http.ClientStubCtrl.on_post("/root/v2/pipeline", 200, r#"{"baton":null,"results":[
+            {"type":"ok","response":{"type":"sequence"}},{"type":"ok","response":{"type":"close"}}]}"#)
+        client.sequence("CREATE TABLE t(n);\nINSERT INTO t VALUES(1);")?
+        let req = single_post(r#"{"baton":null,"requests":[
+            {"type":"sequence","sql":"CREATE TABLE t(n);\nINSERT INTO t VALUES(1);"},{"type":"close"}]}"#)?
+        assert req.url == "https://db.example/root/v2/pipeline"
+    }
+}
+
+test "invalid destinations, tokens and non-finite values fail before POST" {
+    provide { http.Client.Stub(.empty()) } {
+        for url in ["libsql://", "file:tmp", "https://token@db", "https://db/?a", "https://db#frag", "http://remote.example"] {
+            assert (try Client.new(url: url.clone())) is .Err(.InvalidUrl)
+        }
+        for token in ["", "bad\r\nheader"] {
+            assert (try Client.new(url: "https://db", auth_token: .Some(token.clone()))) is .Err(.InvalidToken)
+        }
+        let client = Client.new(url: "http://localhost:8080")?
+        for f in [std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY] {
+            let invalid = try client.execute(sql: "SELECT ?", args: .Positional([.Float(f)]))
+            assert invalid is .Err(.NonFiniteFloat)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "transport, authorization and HTTP failures stay distinct with no write retries" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db")?
+        http.ClientStubCtrl.on_error(.Post, .Any, .Timeout(.Total))
+        let timeout = try client.execute(sql: "INSERT INTO t DEFAULT VALUES")
+        assert timeout is .Err(.Transport(.Timeout(.Total)))
+        for status in [401u16, 403u16] {
+            stub(status, "sensitive")
+            assert (try client.execute(sql: "SELECT 1")) == .Err(.Authentication(status))
+        }
+        stub(503, "not JSON")
+        assert (try client.execute(sql: "SELECT 1")) == .Err(.Http { status: 503, kind: .Status })
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "SQL errors retain code and message inside a successful HTTP response" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db")?
+        stub(200, r#"{"baton":null,"results":[{"type":"error","error":{"message":"no such table","code":"SQLITE_UNKNOWN"}},
+            {"type":"ok","response":{"type":"close"}}]}"#)
+        assert (try client.sequence("DROP TABLE missing")) == .Err(.Sql { code: .Some("SQLITE_UNKNOWN"), message: "no such table" })
+    }
+}
+
+test "malformed streams never look like successful statements" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db")?
+        let ok = r#"{"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[],"affected_row_count":0}}}"#
+        let close = r#"{"type":"ok","response":{"type":"close"}}"#
+        for body in [
+            "not json", "{}", "{\"results\":[]}", "{\"results\":[$ok]}", "{\"results\":[$ok,$close,$close]}",
+            "{\"results\":[$ok,$ok]}", "{\"baton\":\"still-open\",\"results\":[$ok,$close]}",
+            "{\"results\":[$ok,$close]}garbage",
+        ] {
+            stub(200, body)
+            assert (try client.execute(sql: "SELECT 1")) is .Err(.Protocol(_))
+        }
+        success(r#"{"type":"sequence"}"#)
+        assert (try client.execute(sql: "SELECT 1")) is .Err(.Protocol(_))
+        stub(200, "{\"results\":[$ok,{\"type\":\"error\",\"error\":{\"message\":\"close failed\"}}]}")
+        assert (try client.execute(sql: "SELECT 1")) == .Err(.Sql { code: .None, message: "close failed" })
+    }
+}
+
+test "bad row shape, malformed cells and out of range metadata fail decoding" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db")?
+        for field in [
+            r#""rows":[[]]"#,
+            r#""rows":[[{"type":"integer","value":1}]]"#,
+            r#""rows":[[{"type":"integer","value":"9223372036854775808"}]]"#,
+            r#""rows":[[{"type":"integer","value":"-9223372036854775809"}]]"#,
+            r#""rows":[[{"type":"float","value":null}]]"#,
+            r#""rows":[[{"type":"blob","base64":"?"}]]"#,
+            r#""rows":[[{"type":"text"}]]"#,
+            r#""rows":[[{"type":"unknown"}]]"#,
+            r#""rows":[],"last_insert_rowid":"abc""#,
+            r#""rows":[],"replication_index":"-1""#,
+        ] {
+            success("{\"type\":\"execute\",\"result\":{\"cols\":[{\"name\":\"v\"}],\"affected_row_count\":0,$field}}")
+            assert (try client.execute(sql: "SELECT 1")) is .Err(.Protocol(_))
+        }
+    }
+}

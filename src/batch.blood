@@ -1,0 +1,92 @@
+namespace libsql
+
+@derive(std.Json)
+priv struct Batch {
+    priv steps: Vec<Step>
+}
+
+@derive(std.Json)
+priv struct Step {
+    @std.Json(omit_empty: true) priv condition: Option<Condition> = .None
+    priv stmt: WireStatement
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Condition {
+    Ok { step: u64 },
+    Not { cond: Success },
+}
+
+@derive(std.Json)
+priv struct Success {
+    @std.Json(rename: "type") priv kind: str = "ok"
+    priv step: u64
+}
+
+@derive(std.Json)
+priv struct BatchResult {
+    priv step_results: Vec<Option<StatementResult>>
+    priv step_errors: Vec<Option<ServerError>>
+    priv replication_index: Option<str>
+}
+
+priv fn transaction_control(sql: str) -> bool {
+    let start = 0u64
+    while start < sql.len() {
+        if std.text.is_ascii_space(sql.byte(start)) || sql.byte(start) == ';' {
+            start += 1
+        } else if sql[start..].starts_with("--") {
+            start = sql.find_from("\n", start + 2) ?? return false
+        } else if sql[start..].starts_with("/*") {
+            let end = sql.find_from("*/", start + 2) ?? return false
+            start = end + 2
+        } else if sql[start..].starts_with("\u{feff}") {
+            start += 3
+        } else { break }
+    }
+    let end = start
+    while end < sql.len() && std.text.is_ascii_alpha(sql.byte(end)) { end += 1 }
+    for word in ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"] {
+        if std.text.eq_ignore_ascii_case(sql[start..end], word) { return true }
+    }
+    false
+}
+
+priv fn atomic_batch(statements: [Statement]) -> Batch fails { Error } {
+    let steps = Vec.with_capacity<Step>(statements.len() + 3)
+    steps.push(Step { stmt: .{ sql: "BEGIN" } })
+    for stmt in statements {
+        if transaction_control(stmt.sql) { fail .TransactionControl }
+        steps.push(Step { condition: .Some(.Ok(steps.len() - 1)), stmt: encode_statement(stmt)? })
+    }
+    let commit = steps.len()
+    steps.push(Step { condition: .Some(.Ok(commit - 1)), stmt: .{ sql: "COMMIT" } })
+    steps.push(Step { condition: .Some(.Not(Success { step: commit })), stmt: .{ sql: "ROLLBACK" } })
+    Batch { steps }
+}
+
+pub fn Client.batch(client: Client, statements: [Statement]) -> Vec<ResultSet> needs { http.Client } fails { Error } {
+    let response = pipeline(client, .Batch(atomic_batch(statements)?))?
+    let .Batch(batch) = move response else { fail .Protocol("expected batch response") }
+    let count = statements.len()
+    let steps = move batch.step_results
+    if steps.len() != count + 3 || batch.step_errors.len() != steps.len() {
+        fail .Protocol("unexpected number of batch steps")
+    }
+    for error in move batch.step_errors {
+        if move error is .Some(e) { fail server_error(move e) }
+    }
+    if steps[0].is_none() || steps[count + 1].is_none() || steps[count + 2].is_some() {
+        fail .Protocol("batch did not commit")
+    }
+    let index = replication_index(batch.replication_index)?
+    let results = Vec.with_capacity<ResultSet>(count)
+    for i in 1..=count {
+        let .Some(step) = std.mem.replace(mut steps[i], .None) else { fail .Protocol("skipped statement") }
+        let result = result_set(move step)?
+        if result.replication_index.is_none() { result.replication_index = index }
+        results.push(move result)
+    }
+    results
+}

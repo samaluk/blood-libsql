@@ -1,0 +1,165 @@
+namespace libsql
+
+@derive(std.Json)
+priv struct Pipeline {
+    priv baton: Option<str> = .None
+    priv requests: Vec<Request>
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Request {
+    Execute { stmt: WireStatement },
+    Batch { batch: Batch },
+    Sequence { sql: str },
+    Close,
+}
+
+@derive(std.Json)
+priv struct WireStatement {
+    priv sql: str
+    @std.Json(omit_empty: true) priv args: Vec<WireValue> = []
+    @std.Json(omit_empty: true) priv named_args: Vec<NamedArg> = []
+}
+
+@derive(std.Json)
+priv struct NamedArg {
+    priv name: str
+    priv value: WireValue
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum WireValue {
+    Null,
+    Integer { value: str },
+    Float { value: f64 },
+    Text { value: str },
+    Blob { base64: str },
+}
+
+@derive(std.Json)
+priv struct PipelineResult {
+    priv baton: Option<str>
+    priv results: Vec<StreamResult>
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum StreamResult {
+    Ok { response: Response },
+    Error { error: ServerError },
+}
+
+@derive(std.Json)
+priv struct ServerError {
+    priv code: Option<str>
+    priv message: str
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Response {
+    Execute { result: StatementResult },
+    Batch { result: BatchResult },
+    Sequence,
+    Close,
+}
+
+@derive(std.Json)
+priv struct StatementResult {
+    priv cols: Vec<Column>
+    priv rows: Vec<Vec<WireValue>>
+    priv affected_row_count: u64
+    priv last_insert_rowid: Option<str>
+    priv replication_index: Option<str>
+}
+
+priv fn server_error(move error: ServerError) -> Error {
+    let ServerError { code, message } = move error
+    let .Some(name) = move code else { return .Sql { code: .None, message } }
+    if name == "TRANSACTION_TIMEOUT" || name == "TRANSACTION_BUSY" || name == "STREAM_EXPIRED" {
+        return .Transaction { code: name, message }
+    }
+    if name.starts_with("SQLITE_") || name.starts_with("SQL_") || name.starts_with("ARGS_") || name == "SCHEMA_MIGRATION_ERROR" {
+        return .Sql { code: .Some(name), message }
+    }
+    .Hrana { code: name, message }
+}
+
+priv fn stream_response(move result: StreamResult) -> Response fails { Error } {
+    match move result {
+        .Ok(response) => response,
+        .Error(error) => fail server_error(move error),
+    }
+}
+
+priv fn encode_value(value: Value) -> WireValue fails { Error } {
+    match value {
+        .Null => .Null,
+        .Integer(i) => .Integer("$i"),
+        .Float(f) => {
+            if !std.f64.is_finite(f) { fail .NonFiniteFloat }
+            .Float(f)
+        },
+        .Text(s) => .Text(s.clone()),
+        .Blob(bytes) => .Blob(std.enc.base64_str(bytes, .StandardNoPad)),
+    }
+}
+
+priv fn encode_statement(stmt: Statement) -> WireStatement fails { Error } {
+    let sql = stmt.sql.clone()
+    match stmt.args {
+        .Positional(args) => WireStatement { sql, args: [encode_value(arg)? for arg in args] },
+        .Named(args) => WireStatement {
+            sql, named_args: [NamedArg { name: arg.0.clone(), value: encode_value(arg.1)? } for arg in args],
+        },
+    }
+}
+
+priv fn integer(s: str) -> i64 fails { Error } {
+    try { std.num.parse_i64(s)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Protocol("invalid signed integer"),
+    }
+}
+
+priv fn decode_value(move value: WireValue) -> Value fails { Error } {
+    match move value {
+        .Null => .Null,
+        .Integer(s) => .Integer(integer(s)?),
+        .Float(f) => .Float(f),
+        .Text(s) => .Text(s),
+        .Blob(s) => {
+            let alphabet: std.enc.Base64 = if s.ends_with("=") { .Standard } else { .StandardNoPad }
+            let bytes = try { std.enc.base64_decode_vec(s, alphabet)? } catch {
+                std.Malformed { .. } => fail .Protocol("invalid base64 blob"),
+            }
+            .Blob(bytes)
+        },
+    }
+}
+
+priv fn replication_index(index: Option<str>) -> Option<u64> fails { Error } {
+    let .Some(s) = index else { return .None }
+    try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Protocol("invalid replication index"),
+    }
+}
+
+priv fn result_set(move result: StatementResult) -> ResultSet fails { Error } {
+    let rows = Vec.with_capacity<Row>(result.rows.len())
+    for cells in move result.rows {
+        if cells.len() != result.cols.len() { fail .Protocol("row width does not match columns") }
+        let values = Vec.with_capacity<Value>(cells.len())
+        for cell in move cells { values.push(decode_value(move cell)?) }
+        rows.push(Row { values })
+    }
+    let last_insert_rowid: Option<i64> = match result.last_insert_rowid {
+        .Some(s) => .Some(integer(s)?),
+        .None => .None,
+    }
+    ResultSet {
+        columns: result.cols, rows, affected_row_count: result.affected_row_count,
+        last_insert_rowid, replication_index: replication_index(result.replication_index)?,
+    }
+}
