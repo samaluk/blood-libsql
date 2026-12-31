@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+
+skill=.agents/skills/blood
+pin=$(mise config get --file mise.toml 'tools."github:anomalyco/blood"')
+
+check_version() {
+    if ! printf '%s\n' "${pin#v}" | cmp -s - "$1/.version"; then
+        echo "Expected Blood $pin in $1/.version. Run mise install and tools/sync-blood-skill." >&2
+        exit 1
+    fi
+}
+
+if [ "$#" -eq 1 ] && [ "$1" = --check ]; then
+    check_version "$skill"
+    missing=$(mise ls --project --current --missing --no-header github:anomalyco/blood)
+    if [ -n "$missing" ]; then
+        exit 0
+    fi
+elif [ "$#" -ne 0 ]; then
+    echo 'Usage: tools/sync-blood-skill [--check]' >&2
+    exit 2
+fi
+
+release=$(mise where "github:anomalyco/blood@$pin")
+bundle=$release/share/skill
+check_version "$bundle"
+
+if [ "$#" -eq 0 ]; then
+    mkdir -p .agents/skills
+    tmp=$(mktemp -d .agents/skills/.sync.XXXXXX)
+    trap 'rm -rf "$tmp"' EXIT
+    cp -R "$bundle" "$tmp/blood"
+    cp "$release/LICENSE" "$tmp/blood.LICENSE"
+    rm -rf "$skill"
+    mv "$tmp/blood" "$skill"
+    mv "$tmp/blood.LICENSE" "$skill.LICENSE"
+fi
+
+if ! diff -qr "$bundle" "$skill" || ! cmp "$release/LICENSE" "$skill.LICENSE"; then
+    echo "Blood skill differs from $pin. Run tools/sync-blood-skill." >&2
+    exit 1
+fi
