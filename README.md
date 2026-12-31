@@ -13,11 +13,11 @@ Blood 0.0.26 marks its [TLS implementation](https://github.com/anomalyco/blood/t
 
 ## Try it locally
 
-From this checkout on x86-64 Linux with [mise](https://mise.jdx.dev/), run the following commands. The loopback runner also uses `curl`, `tar`, `xz`, `sha256sum` and `ss`.
+On x86-64 Debian or Ubuntu, install [mise](https://mise.jdx.dev/) and review [the build and loopback dependencies](mise.toml). Bootstrap installs the apt packages and pinned developer tools.
 
 ```sh
 mise trust
-mise install
+mise bootstrap --only packages,tools
 mise run check
 mise run loopback
 ```
