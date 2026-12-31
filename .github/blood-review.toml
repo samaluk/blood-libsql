@@ -1,0 +1,39 @@
+sources = [
+  "https://github.com/anomalyco/blood/releases/tag/v0.0.27",
+  "https://github.com/anomalyco/blood/releases/tag/v0.0.28",
+  "https://github.com/anomalyco/blood/compare/5e39bf1df33b6f948a10ad29dc8060682bf0233d...c3b7430d145ebedb7248e0b92a86780d14c8c211",
+  "https://github.com/anomalyco/blood/blob/v0.0.28/pkg/tls/awslc/README.md",
+]
+features = "0.0.27 makes TLS explicit in ClientFetch and requires grant sources. 0.0.28 replaces the OpenSSL provider with AWS-LC. Only the consuming HTTPS app opts into native code."
+workarounds = "Remove the transitive TLS grant now that the binaries depend on tls directly. Retain the fetch before frozen checks because a fresh cache still lacks package provenance receipts."
+proof = "26 offline tests passed. Loopback and the Node cross-check passed without TLS archives. A fresh Git consumer printed first. With system Clang 19 and tls.awslc the consumer rejected a self-signed loopback certificate as UnknownCa."
+
+[pins.compiler]
+range = ["v0.0.26", "v0.0.28"]
+decision = "adopt"
+reason = "Sync the skill and qualify grants with .Blood to bind each transitive capability to its source."
+
+[pins.http]
+range = ["5e39bf1df33b6f948a10ad29dc8060682bf0233d", "c3b7430d145ebedb7248e0b92a86780d14c8c211"]
+decision = "adopt"
+reason = "Keep http.Client as the library boundary so callers control ClientFetch and certificate policy."
+
+[pins.tls]
+range = ["5e39bf1df33b6f948a10ad29dc8060682bf0233d", "c3b7430d145ebedb7248e0b92a86780d14c8c211"]
+decision = "adopt"
+reason = "Use tls.Disabled for plain HTTP and document the optional AWS-LC layers for HTTPS."
+
+[pins."tls.io"]
+range = ["5e39bf1df33b6f948a10ad29dc8060682bf0233d", "c3b7430d145ebedb7248e0b92a86780d14c8c211"]
+decision = "adopt"
+reason = "Keep socket access transitive through http and retain only its filesystem and network grants."
+
+[pins.schedule]
+range = ["5e39bf1df33b6f948a10ad29dc8060682bf0233d", "c3b7430d145ebedb7248e0b92a86780d14c8c211"]
+decision = "adopt"
+reason = "Resolve with http at the compiler tag and preserve the clock-only grant for scheduling."
+
+[pins.html]
+range = ["5e39bf1df33b6f948a10ad29dc8060682bf0233d", "c3b7430d145ebedb7248e0b92a86780d14c8c211"]
+decision = "skip"
+reason = "Take the transitive pin required by http. Hrana exchanges JSON so the client needs no HTML APIs or grants."

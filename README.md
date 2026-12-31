@@ -1,6 +1,6 @@
 # blood-libsql
 
-A pure Blood 0.0.26 client for Turso and self-hosted libSQL over the [Hrana v2 HTTP pipeline](https://github.com/tursodatabase/libsql/blob/main/docs/HTTP_V2_SPEC.md). The library uses Blood’s HTTP client, JSON codec and base64 encoder. It has no FFI, subprocesses or JavaScript dependencies.
+A pure Blood 0.0.28 client for Turso and self-hosted libSQL over the [Hrana v2 HTTP pipeline](https://github.com/tursodatabase/libsql/blob/main/docs/HTTP_V2_SPEC.md). The library uses Blood’s HTTP client, JSON codec and base64 encoder. It has no FFI, subprocesses or JavaScript dependencies.
 
 | When you need to… | Use | HTTP requests |
 | --- | --- | --- |
@@ -9,7 +9,7 @@ A pure Blood 0.0.26 client for Turso and self-hosted libSQL over the [Hrana v2 H
 | Run a trusted SQL script | `db.sequence` | One |
 | Compute the next write from a query result | `db.begin` | One to begin, one per statement, one to finish |
 
-Blood 0.0.26 marks its [TLS implementation](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/http) as early pre-alpha and unaudited. Follow upstream guidance and avoid production use.
+Blood 0.0.28 marks its [TLS implementation](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/tls) as early pre-alpha and unaudited. Follow upstream guidance and avoid production use.
 
 ## Try it locally
 
@@ -35,11 +35,11 @@ Package {
     deps: [
         Dep { name: "libsql", source: .Git { url: "https://github.com/samaluk/blood-libsql.git", rev: "REV" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -94,7 +94,7 @@ pub fn advance(db: libsql.Client, id: str, limit: i64) -> bool
 ```blood
 pub fn main() fails { libsql.Error, std.Malformed, std.Overflow } {
     provide {
-        std.sys.Host, http.DnsLookup,
+        std.sys.Host, http.DnsLookup, tls.Disabled,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let port = std.num.parse_u16(std.sys.Env.var("BLOOD_LIBSQL_PORT") ?? "")?
@@ -113,7 +113,7 @@ pub fn main() fails { libsql.Error, std.Malformed, std.Overflow } {
 }
 ```
 
-Run these commands from the app directory with Blood 0.0.26 on your path. Substitute the path to your checkout. The example prints `first`. Commit `package.lock` with your app.
+Run these commands from the app directory with Blood 0.0.28 on your path. Substitute the path to your checkout. The example prints `first`. Commit `package.lock` with your app.
 
 ```sh
 blood pkg lock
@@ -121,9 +121,21 @@ blood pkg fetch
 /path/to/blood-libsql/tools/with-sqld blood --frozen run app.main
 ```
 
+### Choose a TLS provider
+
+The library only needs `http.Client`. The app supplies the transport. The example and benchmark use `tls.Disabled` for loopback HTTP and need no TLS archives.
+
+For HTTPS with Blood’s AWS-LC provider, keep the direct `tls` dependency and add this entry to the app’s `deps` before locking and fetching again.
+
+```blood
+Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+```
+
+Replace `tls.Disabled` with `tls.awslc.Sys, tls.awslc.Live` and use `http.ClientFetch(http.ClientFetchConfig.default())`. This opts the app into the provider’s native archives. Use an HTTPS or `libsql://` URL. Certificate failures surface as `libsql.Error.Transport` with an `http.RequestError.Tls` cause.
+
 ## Using the API
 
-- **Connections** — `libsql://` selects HTTPS. Use `libsql.Client.new(url: url, auth_token: .Some(token), timeout: .{ total_ms: 5000 })?` for bearer authentication and a per-request timeout. Omit either option to use the default. Use `http.ClientFetch(http.ClientFetchConfig.default())` for HTTPS. Cleartext HTTP is restricted to loopback.
+- **Connections** — `libsql://` selects HTTPS. Use `libsql.Client.new(url: url, auth_token: .Some(token), timeout: .{ total_ms: 5000 })?` for bearer authentication and a per-request timeout. Omit either option to use the default. Cleartext HTTP is restricted to loopback.
 - **Values** — Bind `.Null`, `.Integer(i64)`, `.Float(f64)`, `.Text(str)` or `.Blob(Vec<u8>)`. Integers travel as signed decimal strings and blobs as base64. A statement takes positional arguments or named pairs. Bind data separately from SQL.
 - **Results** — `ResultSet` exposes `columns`, `rows`, `affected_row_count`, `last_insert_rowid` and `replication_index`. A batch returns one result per input in order. `column_index(name)` matches names exactly and rejects missing or ambiguous names. Resolve it once before iterating over rows.
 - **Rows** — `row.int(i)`, `row.float(i)`, `row.text(i)` and `row.blob(i)` check zero-based indices and types. Text and blob views borrow from the row. Use `.to_owned()` or `.to_vec()` to keep them longer. `opt_int`, `opt_float`, `opt_text` and `opt_blob` return `.None` only for SQL NULL. Missing columns and mismatched types still fail.
@@ -139,16 +151,16 @@ A failed statement ends the transaction. If the server supplies a usable baton, 
 
 ## Loopback benchmark
 
-This run used a shared Intel Core i7-8700K host with Debian 13 x86-64, Blood 0.0.26 (`--release`, generic CPU), Node 24.24.0 and `@libsql/client/http` 0.18.0 in bigint mode. Both clients spoke Hrana v2 over HTTP to the same local `sqld` 0.24.32. The results exclude TLS and network latency to a remote database. Timings vary with host load.
+This run used a shared Intel Core i7-8700K host with Debian 13 x86-64 (two logical CPUs), Blood 0.0.28 (`--release`, generic CPU), Node 24.24.0 and `@libsql/client/http` 0.18.0 in bigint mode. Both clients spoke Hrana v2 over HTTP to the same local `sqld` 0.24.32. The results exclude TLS and network latency to a remote database. Timings vary with host load.
 
 | Metric | Blood | @libsql/client |
 | --- | ---: | ---: |
-| Cold start to first row | 2.469 ms | 97.742 ms |
-| Single query | 0.563 ms | 1.746 ms |
-| 100-row atomic batch | 2.400 ms | 3.952 ms |
-| Interactive transaction | 1.450 ms | 3.440 ms |
-| Peak RSS | 3.46 MiB | 102.86 MiB |
-| Executable | 1.89 MiB | 121.07 MiB |
+| Cold start to first row | 2.992 ms | 132.977 ms |
+| Single query | 0.665 ms | 1.795 ms |
+| 100-row atomic batch | 2.865 ms | 4.404 ms |
+| Interactive transaction | 1.867 ms | 4.990 ms |
+| Peak RSS | 2.85 MiB | 102.47 MiB |
+| Executable | 1.04 MiB | 121.07 MiB |
 
 The [harness](bench/measure.mjs) alternates client order and runs one operation at a time. All latencies are medians.
 
