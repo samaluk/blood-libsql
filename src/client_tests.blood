@@ -105,6 +105,16 @@ test "transport, authorization and HTTP failures stay distinct with no write ret
     }
 }
 
+test "certificate failures preserve the TLS cause and never retry a write" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db")?
+        let rejection = http.RequestError.Tls { kind: .UnknownCa, detail: "untrusted issuer" }
+        http.ClientStubCtrl.on_error(.Post, .Any, rejection.clone())
+        assert (try client.execute(sql: "INSERT INTO t DEFAULT VALUES")) == .Err(.Transport(rejection))
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
 test "SQL errors retain code and message inside a successful HTTP response" {
     provide { http.Client.Stub(.empty()) } {
         let client = Client.new(url: "libsql://db")?
