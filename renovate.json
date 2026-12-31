@@ -1,10 +1,4 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
-  "packageRules": [
-    {
-      "matchPackageNames": ["conda:clang", "conda:lld"],
-      "groupName": "LLVM toolchain"
-    }
-  ]
+  "extends": ["config:recommended"]
 }

@@ -13,7 +13,7 @@ Blood 0.0.26 marks its [TLS implementation](https://github.com/anomalyco/blood/t
 
 ## Try it locally
 
-From this checkout on x86-64 Linux with [mise](https://mise.jdx.dev/), run the following commands. The loopback runner also uses `curl`, `tar`, `xz`, `sha256sum` and `ss`.
+On x86-64 Linux, install [mise](https://mise.jdx.dev/), Clang 16+ and LLD. The loopback runner also uses `curl`, `tar`, `xz`, `sha256sum` and `ss`.
 
 ```sh
 mise trust
