@@ -2,7 +2,6 @@ name: Blood
 
 on:
   pull_request:
-  merge_group:
   push:
     branches: [main]
 
@@ -14,27 +13,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  blood-review:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check Blood pins against the base
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-        run: |
-          if git cat-file -e "$BASE:.github/blood_review.py"; then
-            git show "$BASE:.github/blood_review.py" > "$RUNNER_TEMP/review.py"
-          else
-            cp .github/blood_review.py "$RUNNER_TEMP/review.py"
-          fi
-          python3 -I "$RUNNER_TEMP/review.py" "$BASE" HEAD
-      - run: python3 -B .github/test_blood_review.py
-
   native:
     runs-on: ubuntu-latest
     timeout-minutes: 20

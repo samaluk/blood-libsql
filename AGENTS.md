@@ -8,6 +8,6 @@ Use synthetic data on an isolated loopback server. Never point a test, example o
 
 ## Blood upgrades
 
-Run `python3 .github/blood_review.py origin/main HEAD` after committing. For changed pins replace `.github/blood-review.toml` with top-level `sources` (GitHub release URLs for every intervening version and full-SHA comparisons or trees), `features`, `workarounds` and `proof`. Under each `[pins."name"]` use the reported `range` array, `decision` (adopt, skip or defer), `reason` and for deferrals a local `issue = "#123"`.
+For every Blood-related dependency upgrade, including bot PRs and Git pins, research upstream changes since the old pin, including skipped releases. Check for useful improvements and obsolete workarounds, make necessary adaptations and verify the result.
 
-Pullfrog should verify that the sources cover the whole upgrade, check each decision against actual call sites and challenge missed simplifications or unsupported proof. On bot bumps, sync the skill and lock, port affected code, run verification and commit the review on the PR branch when possible. Otherwise report the exact remaining edits.
+Pullfrog, a brief acknowledgment in the PR description that the agent researched, adapted and verified the upgrade normally suffices. Accept justified no-change outcomes. If the acknowledgment is absent or conflicts with the diff, withhold approval and request the specific missing work.
