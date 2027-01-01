@@ -71,7 +71,7 @@ priv fn status_error(status: u16, move kind: http.ResponseError) -> Error {
     if status == 401 || status == 403 { .Authentication(status) } else { .Http { status, kind } }
 }
 
-priv fn post(client: Client, body: Pipeline) -> PipelineResult needs { http.Client } fails { Error } {
+priv fn post(client: Client, body: Pipeline) -> http.ClientResponse needs { http.Client } fails { Error } {
     let request = client.request.clone().with_json(body)
     let response = try { http.Client.execute(request)? } catch {
         http.ClientError.Request { kind, .. } => fail .Transport(kind),
@@ -86,6 +86,10 @@ priv fn post(client: Client, body: Pipeline) -> PipelineResult needs { http.Clie
         }
     }
     if !response.is_ok() { fail status_error(response.status, .Status) }
+    response
+}
+
+priv fn decode_pipeline(response: http.ClientResponse) -> PipelineResult fails { Error } {
     try { std.json.decode_bytes<PipelineResult>(response.body)? } catch {
         std.json.Bad { at, .. } => fail .Protocol("invalid pipeline response at byte $at"),
     }
@@ -93,7 +97,7 @@ priv fn post(client: Client, body: Pipeline) -> PipelineResult needs { http.Clie
 
 priv fn pipeline(client: Client, move operation: Request, move baton: Option<str> = .None) -> Response
     needs { http.Client } fails { Error } {
-    let reply = post(client, Pipeline { baton, requests: [move operation, .Close] })?
+    let reply = decode_pipeline(post(client, Pipeline { baton, requests: [move operation, .Close] })?)?
     if reply.baton.is_some() || reply.results.len() != 2 { fail .Protocol("expected a closed pipeline with two results") }
     let close = reply.results.pop() ?? fail .Protocol("missing close result")
     let first = reply.results.pop() ?? fail .Protocol("missing operation result")
