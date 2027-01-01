@@ -186,3 +186,52 @@ test "a failed commit or close is reported once without reopening the transactio
         assert http.ClientStubCtrl.request_count() == 4
     }
 }
+
+test "malformed execute results roll back only with a fresh baton on a trusted route" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db", auth_token: .Some("test"))?
+        let bad = r#"{"type":"ok","response":{"type":"execute","result":{"cols":[{}],"rows":[[{"type":"unknown"}]],"affected_row_count":0}}}"#
+        for body in [
+            "{\"baton\":\"a\",\"results\":[$bad]}",
+            "{\"baton\":\"\",\"results\":[$bad]}",
+            "{\"baton\":\"b\",\"base_url\":\"https://other\",\"results\":[$bad]}",
+            "{\"baton\":\"b\",\"results\":[$bad]}garbage",
+            "{\"baton\":\"b\",\"base_url\":\"https://db/next\",\"results\":[$bad]}",
+        ] {
+            opened()
+            let tx = db.begin()?
+            defer tx.close()?
+            stub(200, body)
+            http.ClientStubCtrl.on_post("/next/v2/pipeline", 503, "cleanup failed")
+            assert (try tx.execute(sql: "SELECT 1")) is .Err(.Protocol(_))
+            assert (try tx.commit()) is .Err(.TransactionClosed)
+        }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 11
+        assert requests[10].url == "https://db/next/v2/pipeline"
+        assert requests[10].body == .Json(r#"{"baton":"b","requests":[{"type":"execute","stmt":{"sql":"ROLLBACK"}},{"type":"close"}]}"#)
+    }
+}
+
+test "ambiguous transaction envelopes never authorize a rollback" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = Client.new(url: "libsql://db")?
+        let bad = r#"{"type":"ok","response":{"type":"execute","result":{}}}"#
+        for body in [
+            r#"{"baton":"b"}"#,
+            "{\"baton\":\"b\",\"results\":[$bad],\"results\":[$bad]}",
+            "{\"baton\":\"b\",\"results\":[$bad,$bad]}",
+            "{\"baton\":\"b\",\"results\":[]}",
+            "{\"baton\":\"b\",\"results\":[$TX_CLOSE]}",
+            r#"{"baton":"b","results":[{"type":"ok","response":{"type":"batch","result":{}}}]}"#,
+        ] {
+            opened()
+            let tx = db.begin()?
+            let before = http.ClientStubCtrl.request_count()
+            stub(200, body)
+            assert (try tx.execute(sql: "SELECT 1")) is .Err(.Protocol(_))
+            tx.close()?
+            assert http.ClientStubCtrl.request_count() == before + 1
+        }
+    }
+}

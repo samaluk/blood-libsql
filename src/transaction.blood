@@ -9,6 +9,28 @@ priv struct Stream {
     priv baton: Option<str> = .None
 }
 
+@derive(std.Json)
+priv struct StreamHeader {
+    priv baton: str
+    priv base_url: Option<str>
+    priv results: Vec<RecoveryResult>
+}
+
+@derive(std.Json, Copy)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum RecoveryResult {
+    Ok { response: RecoveryResponse },
+}
+
+@derive(std.Json, Copy)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum RecoveryResponse {
+    Execute { result: OpaqueStatement },
+}
+
+@derive(std.Json, Copy)
+priv struct OpaqueStatement {}
+
 priv fn route(mut client: Client, url: str) fails { Error } {
     let next = http.origin(parse_base(url)?)
     for origin in client.origins {
@@ -30,11 +52,25 @@ priv fn run_statement(mut stream: Stream, stmt: Statement) -> ResultSet needs { 
     errdefer { if stream.baton.is_some() { let _ = try finish(mut stream, "ROLLBACK") } }
     if stream.baton.is_some() && transaction_control(stmt.sql) { fail .TransactionControl }
     let operation = Request.Execute(encode_statement(stmt)?)
-    let reply = post(stream.client, Pipeline { baton: stream.baton.take(), requests: [move operation] })?
+    let request = Pipeline { baton: stream.baton.take(), requests: [move operation] }
+    let raw = post(stream.client, request)?
+    let decoded = try decode_pipeline(raw)
+    let reply = match move decoded {
+        .Ok(result) => result,
+        .Err(error) => {
+            let header = std.json.decode_bytes<StreamHeader>(raw.body) ?? fail error
+            if header.results.len() != 1 || header.baton.is_empty() { fail error }
+            if request.baton is .Some(sent) && sent == header.baton { fail error }
+            if header.base_url is .Some(url) { route(mut stream.client, url) ?? fail error }
+            stream.baton = .Some(header.baton)
+            fail error
+        },
+    }
     if reply.base_url is .Some(url) { route(mut stream.client, url)? }
-    if reply.baton is .Some(token) && !token.is_empty() { stream.baton = move reply.baton }
     if reply.results.len() != 1 { fail .Protocol("expected one transaction result") }
     let first = reply.results.pop() ?? fail .Protocol("missing transaction result")
+    if first is .Ok(response) && !(response is .Execute(_)) { fail .Protocol("expected execute response") }
+    if reply.baton is .Some(token) && !token.is_empty() { stream.baton = move reply.baton }
     let response = stream_response(move first)?
     if stream.baton.is_none() { fail .InvalidBaton }
     execute_result(move response)?
