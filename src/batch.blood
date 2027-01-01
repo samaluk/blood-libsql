@@ -77,14 +77,15 @@ pub fn Client.batch(client: Client, statements: [Statement]) -> Vec<ResultSet> n
     for error in move batch.step_errors {
         if move error is .Some(e) { fail server_error(move e) }
     }
-    if steps[0].is_none() || steps[count + 1].is_none() || steps[count + 2].is_some() {
+    if steps[count + 2].is_some() {
         fail .Protocol("batch did not commit")
     }
     let index = replication_index(batch.replication_index)?
     let results = Vec.with_capacity<ResultSet>(count)
-    for i in 1..=count {
-        let .Some(step) = std.mem.replace(mut steps[i], .None) else { fail .Protocol("skipped statement") }
+    for i in 0..count + 2 {
+        let step = steps[i].take() ?? fail .Protocol("skipped batch step")
         let result = result_set(move step)?
+        if i == 0 || i == count + 1 { continue }
         if result.replication_index.is_none() { result.replication_index = index }
         results.push(move result)
     }

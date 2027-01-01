@@ -83,3 +83,15 @@ test "transaction failures and Hrana limits remain distinguishable from SQL erro
         assert large == .Err(.Hrana { code: "RESPONSE_TOO_LARGE", message: "too big" })
     }
 }
+
+test "batch validates BEGIN and COMMIT results even without user statements" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = Client.new(url: "libsql://db")?
+        let bad_row = r#"{"cols":[],"rows":[[{"type":"null"}]],"affected_row_count":0}"#
+        let bad_id = r#"{"cols":[],"rows":[],"affected_row_count":0,"last_insert_rowid":"9223372036854775808"}"#
+        for results in ["$bad_row,$EMPTY_STEP,null", "$EMPTY_STEP,$bad_id,null"] {
+            batch_reply(results, "null,null,null")
+            assert (try client.batch([])) is .Err(.Protocol(_))
+        }
+    }
+}
